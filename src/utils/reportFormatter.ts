@@ -95,6 +95,12 @@ export function createCleanSessionMetadata(now: Date = new Date()): MeetingMetad
   };
 }
 
+export const DEFAULT_ISI_KEGIATAN =
+  '1. [Konteks & Pokok Bahasan: Menunggu input rekaman suara atau pindaian kamera sesi ini.]\n\n2. [hasil Rapat]';
+
+const LEGACY_PLACEHOLDER_PREFIX =
+  '1. [Konteks & Pokok Bahasan: Menunggu input rekaman suara per 5 menit';
+
 export function createCleanSessionReport(): MeetingReportResult {
   return {
     judulKegiatan: '',
@@ -103,41 +109,47 @@ export function createCleanSessionReport(): MeetingReportResult {
     pimpinanRapat: '',
     pesertaRapat: '',
     tempat: '',
-    isiKegiatan:
-      '1. [Konteks & Pokok Bahasan: Menunggu input rekaman suara atau pindaian kamera sesi ini.]\n\n2. [Analisis Teknis, Pembahasan & Temuan: -]\n\n3. [Keputusan, Direktif Pimpinan & Langkah Tindak Lanjut: -]',
+    isiKegiatan: DEFAULT_ISI_KEGIATAN,
     executiveSummary: '',
+    correlationAnalysis: '',
+    detailedResume: '',
     actionItems: [],
     cleanTranscript: '',
   };
 }
 
 /**
- * Enforces strict double-newline (`\n\n`) spacing between every numbered point (`1.`, `2.`, `3.`, etc.)
- * so the report never renders as cramped text blocks on mobile or WhatsApp.
+ * Normalizes spacing for the official report body under `Dasar Rapat:`:
+ * - Strips redundant leading `Dasar Rapat:` headers
+ * - Enforces double-newline (`\n\n`) before top-level numbered points (`1.`, `2.`, ...)
+ * - Enforces clean blank lines between lettered sub-points (`a.`, `b.`, `c.`, ...)
  */
 export function normalizeNumberedPointsSpacing(rawBody: string): string {
-  if (!rawBody || !rawBody.trim()) {
-    return '1. [Konteks & Pokok Bahasan: Menunggu input rekaman suara atau pindaian kamera sesi ini.]\n\n2. [Analisis Teknis, Pembahasan & Temuan: -]\n\n3. [Keputusan, Direktif Pimpinan & Langkah Tindak Lanjut: -]';
+  const trimmedRaw = (rawBody || '').trim();
+  if (
+    !trimmedRaw ||
+    (trimmedRaw.startsWith(LEGACY_PLACEHOLDER_PREFIX) &&
+      trimmedRaw.includes('[Keputusan, Direktif Pimpinan & Langkah Tindak Lanjut: -]'))
+  ) {
+    return DEFAULT_ISI_KEGIATAN;
   }
 
-  let normalized = rawBody
+  return trimmedRaw
     .replace(/\r\n/g, '\n')
-    // Ensure any inline or single-newline numbered item ("... \n2. " or "... 2. ") starts after an explicit blank line
-    .replace(/\n+\s*(?=\d+\.\s+)/g, '\n\n')
-    // Collapse 3+ consecutive newlines down to exact double newline (\n\n)
+    .replace(/^(?:\*\*)?dasar\s+rapat\s*:?(?:\*\*)?\s*\n+/i, '')
+    .replace(/\n+[ \t]*(?=\d+\.\s+)/g, '\n\n')
+    .replace(/([^\n:])\n+[ \t]*(?=[a-z]\.\s+)/g, '$1\n\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
-
-  return normalized;
 }
 
 /**
  * Builds the Unified Multi-Modal Session Context Payload (`buildUnifiedSessionContext`)
  * combining all active session inputs:
- * 1. Audio Stream Data (chronological transcripts/translations of all recorded audio chunks)
- * 2. Scanned Invitation Data (`OCR_UNDANGAN`)
- * 3. Scanned Slide / Document Data (`MATERI_PAPARAN`)
- * 4. Field Activity Photos (`DOKUMENTASI_KEGIATAN`)
+ * 1. Audio Stream Data (all 5-minute chunks)
+ * 2. Scanned Invitation Data (`OCR_UNDANGAN`) from camera & manual upload
+ * 3. Scanned Slide / Document Data (`MATERI_PAPARAN`) from camera & manual upload
+ * 4. Field Activity Photos & Visual Observations (`DOKUMENTASI_KEGIATAN`) from camera & manual upload
  */
 export function buildUnifiedSessionContext(
   chunks: AudioChunkItem[],
@@ -161,6 +173,7 @@ export function buildUnifiedSessionContext(
     .filter((p) => p.category === 'OCR_UNDANGAN' && p.status === 'done')
     .map((p) => ({
       photoId: p.id,
+      captureSource: p.captureSource || 'camera',
       capturedAt: p.capturedAt,
       judulKegiatan: p.extractedMetadata?.judulKegiatan,
       hariTanggal: p.extractedMetadata?.hariTanggal,
@@ -168,16 +181,17 @@ export function buildUnifiedSessionContext(
       tempat: p.extractedMetadata?.tempat,
       pimpinanRapat: p.extractedMetadata?.pimpinanRapat,
       pesertaRapat: p.extractedMetadata?.pesertaRapat,
-      extractedText: p.extractedText || '',
+      extractedText: p.extractedText || p.visualCorrelationNote || '',
     }));
 
   const materiPaparanData = capturedPhotos
     .filter((p) => p.category === 'MATERI_PAPARAN' && p.status === 'done')
     .map((p) => ({
       photoId: p.id,
+      captureSource: p.captureSource || 'camera',
       capturedAt: p.capturedAt,
       slideTitle: p.extractedMetadata?.judulKegiatan,
-      extractedKnowledge: p.extractedText || p.confidenceReason || '',
+      extractedKnowledge: p.extractedText || p.visualCorrelationNote || p.confidenceReason || '',
       isiKegiatanDraft: p.isiKegiatanDraft || '',
     }));
 
@@ -189,10 +203,18 @@ export function buildUnifiedSessionContext(
     count: lampiranPhotos.length,
     captions: lampiranPhotos.map(
       (p, idx) =>
-        `Dokumentasi ${idx + 1}: ${
+        `Dokumentasi ${idx + 1} (${p.captureSource === 'upload' ? 'Upload Manual' : 'Kamera'}): ${
           currentMetadata.judulKegiatan || 'Dokumentasi Kegiatan'
         } — ${currentMetadata.hariTanggal || ''} (${p.capturedAt})`
     ),
+    visualObservations: lampiranPhotos
+      .filter((p) => Boolean(p.visualCorrelationNote || p.extractedText))
+      .map((p) => ({
+        photoId: p.id,
+        captureSource: p.captureSource || 'camera',
+        capturedAt: p.capturedAt,
+        observation: p.visualCorrelationNote || p.extractedText || '',
+      })),
   };
 
   return {
@@ -205,13 +227,67 @@ export function buildUnifiedSessionContext(
 }
 
 /**
+ * Builds a ready-to-paste prompt containing all local session data (chunk transcripts, OCR, slides, metadata)
+ * so the operator can paste directly into free external web AI alternatives if Gemini fails.
+ */
+export function buildExternalAiFallbackPrompt(
+  chunks: AudioChunkItem[],
+  capturedPhotos: CapturedPhotoItem[],
+  metadata: MeetingMetadata
+): string {
+  const context = buildUnifiedSessionContext(chunks, capturedPhotos, metadata);
+  return `Anda adalah Perwira Staf Ahli TNI Angkatan Udara (DISKOMLEKAU).
+Tolong gabungkan, korelasikan, dan buat RESUME RAPAT YANG DETIL serta LAPORAN PELAKSANAAN KEGIATAN resmi berdasarkan data berikut:
+
+1. METADATA RAPAT:
+- Judul: ${metadata.judulKegiatan || '(Identifikasi dari transkrip/undangan)'}
+- Hari/Tanggal: ${metadata.hariTanggal || '-'}
+- Jam: ${metadata.pukul || '-'}
+- Tempat: ${metadata.tempat || '-'}
+- Pimpinan: ${metadata.pimpinanRapat || '-'}
+- Peserta: ${metadata.pesertaRapat || '-'}
+- Glosarium Istilah: ${metadata.customGlossary}
+
+2. DATA CHUNK REKAMAN AUDIO (PER 5 MENIT) YANG SUDAH TERKUMPUL (${chunks.length} chunk):
+${
+  context.audioStreamData.length > 0
+    ? context.audioStreamData
+        .map(
+          (seg) =>
+            `[Chunk #${seg.chunkIndex} | ${seg.timestampLabel}]\nRingkasan: ${seg.isiKegiatanSummary}\nTranskrip: ${seg.transcript}`
+        )
+        .join('\n\n')
+    : '(Belum ada transkrip otomatis — silakan unggah file audio chunk yang diunduh ke situs transkripsi gratis lalu tempel teksnya di sini)'
+}
+
+3. HASIL ANALISA GAMBAR UNDANGAN / SLIDE / FOTO KAMERA & UPLOAD MANUAL (${capturedPhotos.length} gambar):
+- OCR Undangan: ${JSON.stringify(context.ocrUndanganData, null, 2)}
+- Materi Paparan: ${JSON.stringify(context.materiPaparanData, null, 2)}
+- Dokumentasi Kegiatan: ${JSON.stringify(context.dokumentasiKegiatanData, null, 2)}
+
+FORMAT OUTPUT YANG DIMINTA (Sesuaikan kedalaman dan banyaknya sub-poin dengan banyaknya data rapat di atas — semakin banyak data/slide/chunk, semakin detil pembahasannya, tanpa mengarang fakta):
+Dasar Rapat:
+
+1. [Dasar rujukan formal, konteks & pokok bahasan rapat]
+
+2. Hasil Rapat:
+a. [Topik pembahasan detil 1 — angka, spesifikasi, argumen, kendala, dan analisis]
+b. [Topik pembahasan detil 2 — dst. sesuai banyaknya data rapat]
+c. [Keputusan, direktif pimpinan, PIC, dan target waktu bila disebutkan]
+
+Sertakan pula:
+- Korelasi Audio & Visual (keterkaitan pembahasan suara dengan gambar undangan/slide/dokumentasi).
+- Resume Detil Rapat (uraian komprehensif seluruh pembahasan tanpa memangkas substansi).
+- Daftar Tindak Lanjut / Action Items (Tugas, PIC/Satuan, Target Waktu).`;
+}
+
+/**
  * Renders the exact official Diskomlekau Notulen template with clean paragraph & item spacing (`\n\n`)
- * for WhatsApp clipboard (`SALIN LAPORAN (WA)`) and Word (`.docx`) export.
  */
 export function buildOfficialReportText(
   metadata: MeetingMetadata,
   isiKegiatan: string,
-  attachmentCount: number = 0
+  _attachmentCount: number = 0
 ): string {
   const waktuSalam = metadata.waktuSalam || detectWaktuSalam();
   const judulKegiatan =
@@ -223,11 +299,6 @@ export function buildOfficialReportText(
   const pesertaRapat = metadata.pesertaRapat?.trim() || '-';
 
   const formattedBody = normalizeNumberedPointsSpacing(isiKegiatan);
-
-  const lampiranSuffix =
-    attachmentCount > 0
-      ? `(Dokumentasi terlampir - ${attachmentCount} foto)`
-      : `(Dokumentasi terlampir)`;
 
   return `Selamat ${waktuSalam}
 
@@ -244,11 +315,12 @@ Mohon ijin melaporkan kegiatan ${judulKegiatan} yang dilaksanakan pada:
 - Pimpinan rapat: ${pimpinanRapat}
 - Peserta rapat : ${pesertaRapat}
 
+Dasar Rapat:
 
 ${formattedBody}
 
 
-Demikian laporan pelaksanaan kegiatan ini kami sampaikan. Terima kasih, selamat ${waktuSalam}. ${lampiranSuffix}`;
+Demikian laporan pelaksanaan kegiatan ini kami sampaikan. Terima kasih, selamat ${waktuSalam}. (Dokumentasi terlampir)`;
 }
 
 export function blobToBase64(blob: Blob): Promise<string> {
